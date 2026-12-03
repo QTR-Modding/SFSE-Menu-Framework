@@ -7,7 +7,6 @@
 
 namespace SFSEMenuFramework::D3D12Renderer
 {
-	[[nodiscard]] bool HasSameIdentity(IUnknown* a_left, IUnknown* a_right) noexcept;
 	[[nodiscard]] bool Initialize(ID3D12Device* a_device);
 	[[nodiscard]] bool SetPlatformInputEnabled(
 		bool a_enabled,

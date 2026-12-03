@@ -1,6 +1,7 @@
 #include "rendering/StreamlineUIPrototype.h"
 
 #include "rendering/D3D12Renderer.h"
+#include "rendering/D3D12Interfaces.h"
 #include "rendering/CommandListState.h"
 #include "rendering/GpuResourceRetirement.h"
 #include "rendering/FrameRouteHistory.h"
@@ -89,13 +90,6 @@ namespace SFSEMenuFramework::StreamlineUIPrototype
 			0x4C6A5AAD, 0xB445, 0x496C,
 			{ 0x87, 0xFF, 0x1A, 0xF3, 0x84, 0x5B, 0xE6, 0x53 }
 		};
-		constexpr GUID streamlineNativeInterface{
-			0xADEC44E2,
-			0x61F0,
-			0x45C3,
-			{ 0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF }
-		};
-
 		struct State final
 		{
 			ComPtr<ID3D12Device> Device;
@@ -138,22 +132,6 @@ namespace SFSEMenuFramework::StreamlineUIPrototype
 			return std::memcmp(&a_left, &a_right, sizeof(StructType)) == 0;
 		}
 
-		using D3D12Renderer::HasSameIdentity;
-
-		template <class T>
-		[[nodiscard]] bool ResolveNative(T* a_object, ComPtr<T>& a_native) noexcept
-		{
-			a_native.Reset();
-			if (!a_object) { return false; }
-			T* native{};
-			if (SUCCEEDED(a_object->QueryInterface(streamlineNativeInterface,
-				reinterpret_cast<void**>(&native))) && native) {
-				a_native.Attach(native);
-			} else {
-				a_native = a_object;
-			}
-			return true;
-		}
 		using OverlayCompositor::RtvFormat;
 
 		[[nodiscard]] bool CreateStaticResources(State& a_state)
@@ -237,7 +215,7 @@ namespace SFSEMenuFramework::StreamlineUIPrototype
 				}
 				a_state.Initialized = true;
 				logger::info("Streamline UI overlay renderer initialized");
-			} else if (!HasSameIdentity(a_state.Device.Get(), a_device)) {
+			} else if (!D3D12Interfaces::HasSameIdentity(a_state.Device.Get(), a_device)) {
 				LogRejection("UI resource device changed");
 				return false;
 			}
@@ -290,28 +268,28 @@ namespace SFSEMenuFramework::StreamlineUIPrototype
 				return false;
 			}
 
-			ComPtr<ID3D12GraphicsCommandList> proxyList;
+			ComPtr<ID3D12GraphicsCommandList> commandList;
 			if (FAILED(reinterpret_cast<IUnknown*>(a_commandBuffer)->QueryInterface(
-					IID_PPV_ARGS(proxyList.GetAddressOf()))) ||
-				!proxyList || proxyList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-				LogRejection("command buffer is not a direct D3D12 command list");
+					IID_PPV_ARGS(commandList.GetAddressOf()))) || !commandList) {
+				LogRejection("command buffer is not a D3D12 graphics command list");
 				return false;
 			}
 
+			const auto native = D3D12Interfaces::ResolveNative(commandList.Get());
 			ComPtr<ID3D12GraphicsCommandList> nativeList;
-			if (!ResolveNative(proxyList.Get(), nativeList) || !nativeList) {
-				LogRejection("could not resolve native D3D12 command list");
+			if (!native || FAILED(native.As(&nativeList)) || !nativeList ||
+				nativeList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+				LogRejection("could not resolve a native direct D3D12 command list");
 				return false;
 			}
 
-			ComPtr<ID3D12Device> targetDevice;
-			ComPtr<ID3D12Device> listDevice;
-			ComPtr<ID3D12Device> nativeListDevice;
-			if (FAILED(target->GetDevice(IID_PPV_ARGS(targetDevice.GetAddressOf()))) ||
-				FAILED(proxyList->GetDevice(IID_PPV_ARGS(listDevice.GetAddressOf()))) ||
-				!targetDevice || !listDevice ||
-				!ResolveNative(listDevice.Get(), nativeListDevice) ||
-				!HasSameIdentity(targetDevice.Get(), nativeListDevice.Get())) {
+			const auto targetDevice = D3D12Interfaces::GetNativeDevice(target.Get());
+			const auto listDevice = D3D12Interfaces::GetNativeDevice(nativeList.Get());
+			if (!targetDevice || !listDevice) {
+				LogRejection("could not resolve the command list or UI resource D3D12 device");
+				return false;
+			}
+			if (!D3D12Interfaces::HasSameIdentity(targetDevice.Get(), listDevice.Get())) {
 				LogRejection("command list and UI resource device identity differ");
 				return false;
 			}
@@ -335,7 +313,7 @@ namespace SFSEMenuFramework::StreamlineUIPrototype
 			}
 
 			auto& state = GetState();
-			if (!EnsureRenderer(state, targetDevice.Get(), region.right - region.left,
+			if (!EnsureRenderer(state, listDevice.Get(), region.right - region.left,
 				region.bottom - region.top, targetFormat)) {
 				return false;
 			}
