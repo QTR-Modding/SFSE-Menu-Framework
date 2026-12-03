@@ -2,6 +2,7 @@
 
 #include "platform/win32/Win32PlatformInternal.h"
 #include "rendering/D3D12Renderer.h"
+#include "rendering/D3D12Interfaces.h"
 #include "rendering/StreamlineUIPrototype.h"
 #include "rendering/CommandListState.h"
 #include "rendering/FramePresentBridge.h"
@@ -28,11 +29,6 @@ namespace SFSEMenuFramework::PresentOverlay
 	namespace
 	{
 		using Microsoft::WRL::ComPtr;
-
-		constexpr GUID streamlineNative{
-			0xADEC44E2, 0x61F0, 0x45C3,
-			{ 0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF }
-		};
 
 		enum class HookState : std::uint8_t
 		{
@@ -74,6 +70,7 @@ namespace SFSEMenuFramework::PresentOverlay
 		std::atomic<HookState> hookState{ HookState::Uninitialized };
 		std::atomic_flag deviceChangeLogged{};
 		std::atomic_flag queueChangeLogged{};
+		std::atomic_flag deviceRejectionLogged{};
 
 		[[nodiscard]] State& GetState()
 		{
@@ -92,23 +89,6 @@ namespace SFSEMenuFramework::PresentOverlay
 			return platform.SubclassActive.load(std::memory_order_acquire) &&
 			       !platform.HostWindowTearingDown.load(std::memory_order_acquire) &&
 			       platform.InitializedHostWindow.load(std::memory_order_acquire) == window;
-		}
-
-		using D3D12Renderer::HasSameIdentity;
-
-		template <class T>
-		[[nodiscard]] bool GetNative(T* a_object, ComPtr<T>& a_result)
-		{
-			if (!a_object) {
-				return false;
-			}
-			T* native{};
-			if (SUCCEEDED(a_object->QueryInterface(streamlineNative, reinterpret_cast<void**>(&native))) &&
-				native) {
-				a_result.Attach(native);
-				return true;
-			}
-			return SUCCEEDED(a_object->QueryInterface(IID_PPV_ARGS(a_result.GetAddressOf())));
 		}
 
 		using OverlayCompositor::RtvFormat;
@@ -214,29 +194,40 @@ namespace SFSEMenuFramework::PresentOverlay
 			return true;
 		}
 
+		void LogDeviceRejection(const char* a_reason)
+		{
+			if (!deviceRejectionLogged.test_and_set(std::memory_order_relaxed)) {
+				logger::warn("DXGI Present overlay rejected: {}", a_reason);
+			}
+		}
+
 		[[nodiscard]] bool Initialize(State& a_state, ID3D12Device* a_device, UINT a_bufferCount)
 		{
 			if (a_state.SubmissionFailed) {
 				return false;
 			}
 
-			auto* renderer = RE::CreationRendererPrivate::Renderer::GetSingleton();
+			const auto renderer = RE::CreationRendererPrivate::Renderer::GetSingleton();
+			if (!renderer || !renderer->GetGraphicsQueue()) {
+				return false;
+			}
+			const auto native = D3D12Interfaces::ResolveNative(
+				reinterpret_cast<ID3D12CommandQueue*>(renderer->GetGraphicsQueue()));
 			ComPtr<ID3D12CommandQueue> queue;
-			if (!renderer || !renderer->GetGraphicsQueue() ||
-				!GetNative(
-					reinterpret_cast<ID3D12CommandQueue*>(renderer->GetGraphicsQueue()), queue)) {
+			if (!native || FAILED(native.As(&queue)) || !queue) {
+				LogDeviceRejection("could not resolve the native D3D12 graphics queue");
 				return false;
 			}
 
 			if (a_state.Initialized) {
-				if (!HasSameIdentity(a_state.Device.Get(), a_device)) {
+				if (!D3D12Interfaces::HasSameIdentity(a_state.Device.Get(), a_device)) {
 					if (!deviceChangeLogged.test_and_set(std::memory_order_relaxed)) {
 						logger::critical(
 							"DXGI Present overlay device changed; rendering is disabled for the replacement device");
 					}
 					return false;
 				}
-				if (!HasSameIdentity(a_state.Queue.Get(), queue.Get())) {
+				if (!D3D12Interfaces::HasSameIdentity(a_state.Queue.Get(), queue.Get())) {
 					if (!queueChangeLogged.test_and_set(std::memory_order_relaxed)) {
 						logger::critical(
 							"DXGI Present overlay graphics queue changed; rendering is disabled for the replacement queue");
@@ -246,13 +237,19 @@ namespace SFSEMenuFramework::PresentOverlay
 				return EnsureFrames(a_state, a_bufferCount);
 			}
 
-			a_state.Device = a_device;
-			a_state.Queue = std::move(queue);
+			auto queueDevice = D3D12Interfaces::GetNativeDevice(queue.Get());
+			if (!queueDevice) {
+				LogDeviceRejection("could not resolve the graphics queue's D3D12 device");
+				return false;
+			}
+			if (!D3D12Interfaces::HasSameIdentity(a_device, queueDevice.Get())) {
+				LogDeviceRejection("graphics queue and back buffer device identity differ");
+				return false;
+			}
 
-			ComPtr<ID3D12Device> queueDevice;
-			if (FAILED(a_state.Queue->GetDevice(IID_PPV_ARGS(queueDevice.GetAddressOf()))) ||
-				!HasSameIdentity(a_device, queueDevice.Get()) ||
-				!D3D12Renderer::Initialize(a_device) ||
+			a_state.Device = std::move(queueDevice);
+			a_state.Queue = std::move(queue);
+			if (!D3D12Renderer::Initialize(a_state.Device.Get()) ||
 				!CreateStaticResources(a_state) ||
 				!EnsureFrames(a_state, a_bufferCount)) {
 				return false;
@@ -298,8 +295,9 @@ namespace SFSEMenuFramework::PresentOverlay
 				return;
 			}
 
-			ComPtr<ID3D12Device> device;
-			if (FAILED(backBuffer->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) {
+			const auto device = D3D12Interfaces::GetNativeDevice(backBuffer.Get());
+			if (!device) {
+				LogDeviceRejection("could not resolve the back buffer's D3D12 device");
 				return;
 			}
 

@@ -1,4 +1,5 @@
 #include "rendering/D3D12Renderer.h"
+#include "rendering/D3D12Interfaces.h"
 #include "audio/MenuSounds.h"
 #include "rendering/D3D12Texture.h"
 #include "rendering/BlockingWindowVisibility.h"
@@ -33,19 +34,6 @@
 
 namespace SFSEMenuFramework::D3D12Renderer
 {
-	bool HasSameIdentity(IUnknown* a_left, IUnknown* a_right) noexcept
-	{
-		if (!a_left || !a_right) {
-			return false;
-		}
-
-		Microsoft::WRL::ComPtr<IUnknown> leftIdentity;
-		Microsoft::WRL::ComPtr<IUnknown> rightIdentity;
-		return SUCCEEDED(a_left->QueryInterface(IID_PPV_ARGS(leftIdentity.GetAddressOf()))) &&
-		       SUCCEEDED(a_right->QueryInterface(IID_PPV_ARGS(rightIdentity.GetAddressOf()))) &&
-		       leftIdentity.Get() == rightIdentity.Get();
-	}
-
 	namespace
 	{
 		using Microsoft::WRL::ComPtr;
@@ -309,7 +297,7 @@ namespace SFSEMenuFramework::D3D12Renderer
 		[[nodiscard]] bool InitializeLocked(RendererState& a_state, ID3D12Device* a_device)
 		{
 			if (a_state.Context) {
-				return a_state.Device.Get() == a_device;
+				return D3D12Interfaces::HasSameIdentity(a_state.Device.Get(), a_device);
 			}
 
 			if (a_state.InitializationFailed) {
@@ -514,14 +502,14 @@ namespace SFSEMenuFramework::D3D12Renderer
 		renderInProgress = true;
 		const RenderScope renderScope{ renderInProgress };
 
-		Microsoft::WRL::ComPtr<ID3D12Device> commandListDevice;
-		if (FAILED(a_commandList->GetDevice(IID_PPV_ARGS(commandListDevice.GetAddressOf())))) {
+		const auto commandListDevice = D3D12Interfaces::GetNativeDevice(a_commandList);
+		if (!commandListDevice) {
 			return false;
 		}
 
 		auto& rendererState = GetRendererState();
 		if (!rendererState.Context ||
-			!HasSameIdentity(rendererState.Device.Get(), commandListDevice.Get())) {
+			!D3D12Interfaces::HasSameIdentity(rendererState.Device.Get(), commandListDevice.Get())) {
 			return false;
 		}
 
